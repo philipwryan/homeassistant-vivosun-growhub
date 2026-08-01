@@ -86,15 +86,20 @@ class VivosunHumidifierEntity(CoordinatorEntity[VivosunCoordinator], HumidifierE
         """Return whether the humidifier is misting.
 
         The AeroStream H09 does not report an on/off flag, so fall back to the
-        mist level: it mists whenever its manual level is greater than zero.
+        mist level. Prefer ``hmdf.lv`` (``level``) over ``manu.lv``
+        (``manual_level``): the former is the level the device is actually
+        running at, while the latter is only the manual-mode setpoint and keeps
+        its last value while auto mode drives the output independently. Reading
+        the setpoint first reports a unit misting under auto control as off,
+        which also makes it invisible to any automation gated on its state.
         """
         hmdf = self._hmdf_state()
         on = hmdf.get("on")
         if isinstance(on, bool):
             return on
-        level = hmdf.get("manual_level")
+        level = hmdf.get("level")
         if not isinstance(level, int) or isinstance(level, bool):
-            level = hmdf.get("level")
+            level = hmdf.get("manual_level")
         if isinstance(level, int) and not isinstance(level, bool):
             return level > 0
         return None
@@ -146,6 +151,12 @@ class VivosunHumidifierEntity(CoordinatorEntity[VivosunCoordinator], HumidifierE
         level = hmdf.get("level")
         if isinstance(level, int):
             attrs["level"] = level
+        # Surfaced separately from `level` because the two diverge in auto mode -
+        # the running output moves while the manual setpoint sits still - and
+        # that divergence is exactly what makes on/off confusing to diagnose.
+        manual_level = hmdf.get("manual_level")
+        if isinstance(manual_level, int):
+            attrs["manual_level"] = manual_level
         water_warning = hmdf.get("water_warning")
         if isinstance(water_warning, bool):
             attrs["water_warning"] = water_warning

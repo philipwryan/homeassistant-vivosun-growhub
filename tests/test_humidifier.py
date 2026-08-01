@@ -165,6 +165,37 @@ async def test_humidifier_is_on_derives_from_level_when_on_absent() -> None:
     assert entity.is_on is None
 
 
+async def test_humidifier_is_on_prefers_running_level_over_manual_setpoint() -> None:
+    """Auto mode drives hmdf.lv while manu.lv keeps its last manual value.
+
+    Reading the setpoint first reported a unit misting under auto control as
+    off, which also hid it from any automation gated on its state.
+    """
+    coordinator = _StubCoordinator()
+    entity = _make_entity(coordinator)
+
+    # Observed on real hardware 2026-08-01: auto mode, running at lv 35 (app
+    # step 1), while the manual setpoint sat at 0.
+    coordinator.data = {
+        "shadows": {_HUMIDIFIER_DEV_ID: {"hmdf": {"level": 35, "manual_level": 0, "mode": MODE_AUTO}}}
+    }
+    assert entity.is_on is True
+    assert entity.extra_state_attributes["level"] == 35
+    assert entity.extra_state_attributes["manual_level"] == 0
+
+    # Genuinely idle: both agree on zero.
+    coordinator.data = {
+        "shadows": {_HUMIDIFIER_DEV_ID: {"hmdf": {"level": 0, "manual_level": 0, "mode": MODE_AUTO}}}
+    }
+    assert entity.is_on is False
+
+    # An explicit on flag still wins over any level reasoning.
+    coordinator.data = {
+        "shadows": {_HUMIDIFIER_DEV_ID: {"hmdf": {"on": False, "level": 35, "manual_level": 70}}}
+    }
+    assert entity.is_on is False
+
+
 async def test_humidifier_commands_publish_expected_shadow_payloads() -> None:
     coordinator = _StubCoordinator()
     entity = _make_entity(coordinator)
