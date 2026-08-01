@@ -500,6 +500,16 @@ def build_aircd_target_temp_payload(target_temp: int) -> dict[str, object]:
     return _build_desired_payload(SHADOW_KEY_AIRCON, {"tTemp": target_temp})
 
 
+def build_aircd_target_humidity_payload(target_humidity: int) -> dict[str, object]:
+    """Build desired air conditioner target humidity (raw, scaled by 100).
+
+    Dry mode runs against the unit's own humidity setpoint and stops once it is
+    met, so without this the achievable floor is whatever the device happens to
+    ship with (80% on the observed C08).
+    """
+    return _build_desired_payload(SHADOW_KEY_AIRCON, {"tHumi": target_humidity})
+
+
 def build_aircd_wind_payload(level: int) -> dict[str, object]:
     """Build desired air conditioner wind/fan level payload (0..100)."""
     if level < 0 or level > 100:

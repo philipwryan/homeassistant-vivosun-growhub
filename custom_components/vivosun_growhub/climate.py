@@ -15,6 +15,7 @@ from .entity_helpers import build_device_info, is_entity_available, sensor_slice
 from .shadow import (
     build_aircd_func_payload,
     build_aircd_on_payload,
+    build_aircd_target_humidity_payload,
     build_aircd_target_temp_payload,
     build_aircd_wind_payload,
     build_heat_mode_payload,
@@ -246,6 +247,8 @@ _AIRCON_FUNC_TO_HVAC: dict[int, HVACMode] = {
 }
 _HVAC_TO_AIRCON_FUNC: dict[HVACMode, int] = {mode: func for func, mode in _AIRCON_FUNC_TO_HVAC.items()}
 _AIRCON_FAN_MODES: dict[str, int] = {"low": 25, "medium": 50, "high": 100}
+_AIRCON_MIN_HUMIDITY = 30
+_AIRCON_MAX_HUMIDITY = 80
 
 
 class VivosunAirConditionerClimateEntity(CoordinatorEntity[VivosunCoordinator], ClimateEntity):  # type: ignore[misc]
@@ -256,11 +259,16 @@ class VivosunAirConditionerClimateEntity(CoordinatorEntity[VivosunCoordinator], 
     _attr_supported_features = (
         _EXPLICIT_TURN_FEATURES
         | ClimateEntityFeature.TARGET_TEMPERATURE
+        | ClimateEntityFeature.TARGET_HUMIDITY
         | ClimateEntityFeature.FAN_MODE
     )
     _attr_min_temp = 16
     _attr_max_temp = 32
     _attr_target_temperature_step = 1
+    # Range is inferred, not documented: the observed C08 ships tHumi=8000 (80%)
+    # and the app exposes a 30-80 band. Widen only against real hardware.
+    _attr_min_humidity = _AIRCON_MIN_HUMIDITY
+    _attr_max_humidity = _AIRCON_MAX_HUMIDITY
     _attr_fan_modes: ClassVar[list[str]] = list(_AIRCON_FAN_MODES)
     _enable_turn_on_off_backwards_compatibility = ClimateEntityFeature(0) == _EXPLICIT_TURN_FEATURES
 
@@ -316,12 +324,25 @@ class VivosunAirConditionerClimateEntity(CoordinatorEntity[VivosunCoordinator], 
 
     @property
     def hvac_action(self) -> HVACAction | None:
-        """Return the current HVAC action."""
+        """Return the current HVAC action.
+
+        The unit regulates itself against its own setpoint and stops when it is
+        met, but keeps reporting ``state=1`` and does not always set ``pause``.
+        Reporting the mode verbatim therefore shows a satisfied unit as actively
+        cooling/drying, which is indistinguishable from a unit that is running.
+        Fall back to comparing the measurement against the setpoint so a
+        satisfied unit reads as idle.
+        """
         mode = self.hvac_mode
         if mode == HVACMode.OFF:
             return HVACAction.OFF
         pause = self._aircd_state().get("pause")
         if isinstance(pause, int) and pause == 1:
+            return HVACAction.IDLE
+        if mode == HVACMode.FAN_ONLY:
+            # The fan runs whenever the unit is on; there is nothing to satisfy.
+            return HVACAction.FAN
+        if self._setpoint_satisfied(mode):
             return HVACAction.IDLE
         if mode == HVACMode.COOL:
             return HVACAction.COOLING
@@ -330,6 +351,28 @@ class VivosunAirConditionerClimateEntity(CoordinatorEntity[VivosunCoordinator], 
         if mode == HVACMode.DRY:
             return HVACAction.DRYING
         return HVACAction.FAN
+
+    def _setpoint_satisfied(self, mode: HVACMode) -> bool:
+        """Return True when the measurement has already met the setpoint.
+
+        Inferred, not reported by the device: returns False whenever either side
+        is unknown, so an unknown reading never masquerades as idle.
+        """
+        if mode == HVACMode.DRY:
+            current = self.current_humidity
+            target = self.target_humidity
+            if current is None or target is None:
+                return False
+            return current <= target
+        current_temp = self.current_temperature
+        target_temp = self.target_temperature
+        if current_temp is None or target_temp is None:
+            return False
+        if mode == HVACMode.COOL:
+            return current_temp <= target_temp
+        if mode == HVACMode.HEAT:
+            return current_temp >= target_temp
+        return False
 
     @property
     def target_temperature(self) -> float | None:
@@ -368,6 +411,16 @@ class VivosunAirConditionerClimateEntity(CoordinatorEntity[VivosunCoordinator], 
         return None
 
     @property
+    def target_humidity(self) -> float | None:
+        """Return the target humidity Dry mode regulates against."""
+        target = self._aircd_state().get("target_humidity")
+        if isinstance(target, bool):
+            return None
+        if isinstance(target, int):
+            return target / TEMP_SCALE_FACTOR
+        return None
+
+    @property
     def fan_mode(self) -> str | None:
         """Return the closest named fan mode for the reported wind level."""
         level = self._aircd_state().get("wind_level")
@@ -394,6 +447,11 @@ class VivosunAirConditionerClimateEntity(CoordinatorEntity[VivosunCoordinator], 
             ("func", "function"),
             ("wind_level", "wind_level"),
             ("target_humidity", "target_humidity_raw"),
+            # Without these two the raw power/pause flags are invisible from HA,
+            # so a satisfied unit and a stalled one look identical when
+            # diagnosing "it says drying but the unit is off".
+            ("state", "power_state"),
+            ("pause", "pause"),
         ):
             value = aircd.get(source_key)
             if isinstance(value, int):
@@ -434,6 +492,13 @@ class VivosunAirConditionerClimateEntity(CoordinatorEntity[VivosunCoordinator], 
         target_raw = round(temperature * TEMP_SCALE_FACTOR)
         await self.coordinator.async_publish_shadow_update(
             build_aircd_target_temp_payload(target_raw), device_id=self._device_id
+        )
+
+    async def async_set_humidity(self, humidity: int) -> None:
+        """Set the target humidity used by Dry mode."""
+        target_raw = round(humidity * TEMP_SCALE_FACTOR)
+        await self.coordinator.async_publish_shadow_update(
+            build_aircd_target_humidity_payload(target_raw), device_id=self._device_id
         )
 
     async def async_set_fan_mode(self, fan_mode: str) -> None:

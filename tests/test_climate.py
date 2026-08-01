@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock
 
 import pytest
-from homeassistant.components.climate.const import HVACAction, HVACMode
+from homeassistant.components.climate.const import ClimateEntityFeature, HVACAction, HVACMode
 from homeassistant.const import UnitOfTemperature
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
@@ -20,6 +20,7 @@ from custom_components.vivosun_growhub.models import DeviceInfo, RuntimeData
 from custom_components.vivosun_growhub.shadow import (
     build_aircd_func_payload,
     build_aircd_on_payload,
+    build_aircd_target_humidity_payload,
     build_aircd_target_temp_payload,
     build_aircd_wind_payload,
     build_heat_mode_payload,
@@ -324,3 +325,82 @@ async def test_aircon_set_temperature_converts_from_fahrenheit() -> None:
     coordinator.async_publish_shadow_update.assert_awaited_once_with(
         build_aircd_target_temp_payload(2389), device_id=_AC_DEV_ID
     )
+
+
+async def test_aircon_target_humidity_reads_and_publishes() -> None:
+    coordinator = _StubAirConCoordinator()
+    entity = _make_aircon_entity(coordinator)
+
+    coordinator.data = _aircd_data(state=1, func=3, target_humidity=8000)
+    assert entity.target_humidity == 80
+
+    await entity.async_set_humidity(55)
+    coordinator.async_publish_shadow_update.assert_awaited_once_with(
+        build_aircd_target_humidity_payload(5500), device_id=_AC_DEV_ID
+    )
+
+
+async def test_aircon_supports_target_humidity_feature() -> None:
+    coordinator = _StubAirConCoordinator()
+    entity = _make_aircon_entity(coordinator)
+
+    assert ClimateEntityFeature.TARGET_HUMIDITY & entity.supported_features
+    assert entity.min_humidity == 30
+    assert entity.max_humidity == 80
+
+
+async def test_aircon_dry_reports_idle_once_humidity_target_met() -> None:
+    """A satisfied unit must not look like a running one (pHumi is 55.00%)."""
+    coordinator = _StubAirConCoordinator()
+    entity = _make_aircon_entity(coordinator)
+
+    # Target below the reading: still work to do.
+    coordinator.data = _aircd_data(state=1, func=3, pause=0, target_humidity=5000)
+    assert entity.hvac_action == HVACAction.DRYING
+
+    # Target met -> idle, even though the device still reports state=1.
+    coordinator.data = _aircd_data(state=1, func=3, pause=0, target_humidity=8000)
+    assert entity.hvac_mode == HVACMode.DRY
+    assert entity.hvac_action == HVACAction.IDLE
+
+
+async def test_aircon_cool_reports_idle_once_temp_target_met() -> None:
+    """Probe temp is 26.50C in the fixture."""
+    coordinator = _StubAirConCoordinator()
+    entity = _make_aircon_entity(coordinator)
+
+    coordinator.data = _aircd_data(state=1, func=1, pause=0, target_temp=2400)
+    assert entity.hvac_action == HVACAction.COOLING
+
+    coordinator.data = _aircd_data(state=1, func=1, pause=0, target_temp=2800)
+    assert entity.hvac_action == HVACAction.IDLE
+
+
+async def test_aircon_unknown_setpoint_never_reads_as_idle() -> None:
+    """Missing data must not be mistaken for a satisfied unit."""
+    coordinator = _StubAirConCoordinator()
+    entity = _make_aircon_entity(coordinator)
+
+    coordinator.data = _aircd_data(state=1, func=3, pause=0)
+    assert entity.target_humidity is None
+    assert entity.hvac_action == HVACAction.DRYING
+
+
+async def test_aircon_fan_only_is_never_idle() -> None:
+    coordinator = _StubAirConCoordinator()
+    entity = _make_aircon_entity(coordinator)
+
+    coordinator.data = _aircd_data(state=1, func=4, pause=0, target_humidity=8000, target_temp=2800)
+    assert entity.hvac_mode == HVACMode.FAN_ONLY
+    assert entity.hvac_action == HVACAction.FAN
+
+
+async def test_aircon_exposes_power_and_pause_attributes() -> None:
+    coordinator = _StubAirConCoordinator()
+    entity = _make_aircon_entity(coordinator)
+
+    coordinator.data = _aircd_data(state=1, func=3, pause=1, target_humidity=8000)
+    attrs = entity.extra_state_attributes
+    assert attrs["power_state"] == 1
+    assert attrs["pause"] == 1
+    assert entity.hvac_action == HVACAction.IDLE
