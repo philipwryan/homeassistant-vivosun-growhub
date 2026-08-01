@@ -14,3 +14,7 @@ build/
 docs/recon/
 docs/e2e_fixes/
 scripts/recon/
+
+# Claude Code local overrides / local MCP secrets (never commit)
+.claude/settings.local.json
+.mcp.local.json
