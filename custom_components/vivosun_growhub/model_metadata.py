@@ -193,6 +193,13 @@ _MODEL_METADATA_BY_TOKEN: dict[str, dict[str, object]] = {
             }
         ],
     },
+    "VSPLUGA10": {
+        "default_name": "Vivo Smart Plug A10",
+        "device_type": "plug",
+        "comm_mode_list": ["MQTT"],
+        "channel_param_key": {},
+        "data_upload_groups": [],
+    },
 }
 
 

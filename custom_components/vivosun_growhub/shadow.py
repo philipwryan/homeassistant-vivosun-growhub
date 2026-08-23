@@ -11,11 +11,13 @@ from .const import (
     DFAN_LEVEL_MAP,
     LIGHT_MIN_BRIGHTNESS,
     MODE_AUTO,
+    PLUG_MODE_MANUAL,
     SENSOR_UNAVAILABLE_SENTINEL,
     SHADOW_KEY_AIRCON,
     SHADOW_KEY_AUTO,
     SHADOW_KEY_CIRCULATOR_FAN,
     SHADOW_KEY_CONNECTED,
+    SHADOW_KEY_CYCLE,
     SHADOW_KEY_DEHUMIDIFIER,
     SHADOW_KEY_DUCT_FAN,
     SHADOW_KEY_HEATER,
@@ -27,6 +29,7 @@ from .const import (
     SHADOW_KEY_NW,
     SHADOW_KEY_OSC,
     SHADOW_KEY_PLAN,
+    SHADOW_KEY_PLUG,
     SHADOW_ROOT_REPORTED,
     SHADOW_ROOT_STATE,
     TOPIC_CHANNEL_APP,
@@ -44,6 +47,7 @@ _SUPPORTED_REPORTED_ROOT_KEYS: frozenset[str] = frozenset(
         "dhmdf",
         "heat",
         "aircd",
+        "plug1",
         "plan",
         "cali",
         "btDev",
@@ -145,6 +149,22 @@ class HumidifierState(TypedDict, total=False):
     target_humidity: int | None
 
 
+class PlugState(TypedDict, total=False):
+    """Normalized smart-plug state slice from shadow.reported.plug1.
+
+    On/off runs on the manual level (`manu.lv` 0-100, mirrored in `lv`) like the
+    H09 humidifier. `mode` is 0=manual, 1=cycle, 2=auto; the cycle timer carries
+    on/off durations (seconds).
+    """
+
+    mode: int | None
+    level: int | None
+    manual_level: int | None
+    in_plan: bool
+    cycle_on_dur: int | None
+    cycle_off_dur: int | None
+    cycle_offset: int | None
+
 
 class DehumidifierState(TypedDict, total=False):
     """Normalized dehumidifier state slice from shadow.reported."""
@@ -209,6 +229,7 @@ class ShadowV1State(TypedDict, total=False):
     dhmdf: DehumidifierState
     heat: HeaterState
     aircd: AirConditionerState
+    plug1: PlugState
     connection: ConnectionState
     plan: PlanState
     reported_supported: dict[str, object]
@@ -275,6 +296,10 @@ def parse_reported_fragment(reported_fragment: dict[str, object]) -> ShadowV1Sta
     aircd_raw = _as_dict(reported_fragment.get(SHADOW_KEY_AIRCON))
     if aircd_raw is not None:
         parsed["aircd"] = _parse_aircd_state(aircd_raw)
+
+    plug_raw = _as_dict(reported_fragment.get(SHADOW_KEY_PLUG))
+    if plug_raw is not None:
+        parsed["plug1"] = _parse_plug_state(plug_raw)
 
     if SHADOW_KEY_CONNECTED in reported_fragment:
         parsed["connection"] = ConnectionState(connected=_as_bool(reported_fragment.get(SHADOW_KEY_CONNECTED)))
@@ -452,6 +477,41 @@ def build_hmdf_level_payload(level: int) -> dict[str, object]:
 def build_hmdf_mode_payload(mode: int) -> dict[str, object]:
     """Build desired humidifier mode payload (0=manual, 1=auto)."""
     return _build_desired_payload(SHADOW_KEY_HUMIDIFIER, {SHADOW_KEY_MODE: mode})
+
+
+def build_plug_level_payload(level: int) -> dict[str, object]:
+    """Build desired smart-plug on/off payload (manual mode, `manu.lv` 0-100).
+
+    Verified from recon: the plug runs on its manual level, so 100 turns the
+    outlet on and 0 turns it off. Forces manual mode so a manual on/off wins
+    over any active cycle/auto schedule, mirroring `build_hmdf_level_payload`.
+    """
+    if level < 0 or level > 100:
+        raise ValueError("Plug level must be in range 0..100")
+    return _build_desired_payload(
+        SHADOW_KEY_PLUG,
+        {SHADOW_KEY_MODE: PLUG_MODE_MANUAL, SHADOW_KEY_MANU: {SHADOW_KEY_LEVEL: level}},
+    )
+
+
+def build_plug_mode_payload(mode: int) -> dict[str, object]:
+    """Build desired smart-plug mode payload (0=manual, 1=cycle, 2=auto)."""
+    return _build_desired_payload(SHADOW_KEY_PLUG, {SHADOW_KEY_MODE: mode})
+
+
+def build_plug_cycle_payload(on_dur: int, off_dur: int, offset: int | None = None) -> dict[str, object]:
+    """Build desired smart-plug cycle-timer payload (durations in seconds).
+
+    The app always sends both onDur and offDur together, so callers pass the
+    full pair (reading the current value for the field they aren't changing) to
+    avoid the device resetting the other side of the cycle.
+    """
+    if on_dur < 0 or off_dur < 0:
+        raise ValueError("Plug cycle durations must be non-negative")
+    cycle: dict[str, object] = {"onDur": on_dur, "offDur": off_dur}
+    if offset is not None:
+        cycle["tOffset"] = offset
+    return _build_desired_payload(SHADOW_KEY_PLUG, {SHADOW_KEY_CYCLE: cycle})
 
 
 def build_hmdf_target_payload(target_humidity: int) -> dict[str, object]:
@@ -668,6 +728,38 @@ def _parse_hmdf_state(hmdf: dict[str, object]) -> HumidifierState:
 
     return result
 
+
+
+def _parse_plug_state(plug: dict[str, object]) -> PlugState:
+    # Sparse, like the humidifier parser: emit only keys present in the
+    # fragment so a partial update/accepted heartbeat (e.g. one carrying only
+    # "cycle") can't clobber mode/level back to defaults via _deep_merge_mapping.
+    result: PlugState = {}
+
+    if SHADOW_KEY_MODE in plug:
+        result["mode"] = _as_int(plug.get(SHADOW_KEY_MODE))
+    if "inPlan" in plug:
+        result["in_plan"] = _as_bool(plug.get("inPlan"))
+
+    manu = _as_dict(plug.get(SHADOW_KEY_MANU))
+    manu_has_level = manu is not None and SHADOW_KEY_LEVEL in manu
+    if manu_has_level:
+        result["manual_level"] = _as_int(manu.get(SHADOW_KEY_LEVEL))  # type: ignore[union-attr]
+    if SHADOW_KEY_LEVEL in plug:
+        result["level"] = _as_int(plug.get(SHADOW_KEY_LEVEL))
+    elif manu_has_level:
+        result["level"] = _as_int(manu.get(SHADOW_KEY_LEVEL))  # type: ignore[union-attr]
+
+    cycle = _as_dict(plug.get(SHADOW_KEY_CYCLE))
+    if cycle is not None:
+        if "onDur" in cycle:
+            result["cycle_on_dur"] = _as_int(cycle.get("onDur"))
+        if "offDur" in cycle:
+            result["cycle_off_dur"] = _as_int(cycle.get("offDur"))
+        if "tOffset" in cycle:
+            result["cycle_offset"] = _as_int(cycle.get("tOffset"))
+
+    return result
 
 
 def _parse_dhmdf_state(dhmdf: dict[str, object]) -> DehumidifierState:
