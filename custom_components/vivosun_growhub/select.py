@@ -9,9 +9,10 @@ from typing import TYPE_CHECKING, cast
 from homeassistant.components.select import SelectEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN
+from .const import DOMAIN, PLUG_MODE_CYCLE, PLUG_MODE_MANUAL
 from .coordinator import VivosunCoordinator
-from .entity_helpers import build_device_info, shadow_slice
+from .entity_helpers import build_device_info, is_entity_available, shadow_slice
+from .shadow import build_plug_mode_payload
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
@@ -39,6 +40,14 @@ _PREFIX_TO_MODE: dict[str, str] = {
     cont_id.split("+", maxsplit=1)[0]: name for name, cont_id in _MODE_CONT_IDS.items()
 }
 
+OPTION_PLUG_MANUAL = "Manual"
+OPTION_PLUG_CYCLE = "Cycle"
+_PLUG_MODE_TO_OPTION: dict[int, str] = {
+    PLUG_MODE_MANUAL: OPTION_PLUG_MANUAL,
+    PLUG_MODE_CYCLE: OPTION_PLUG_CYCLE,
+}
+_PLUG_OPTION_TO_MODE: dict[str, int] = {name: mode for mode, name in _PLUG_MODE_TO_OPTION.items()}
+
 
 def _runtime(hass: HomeAssistant, entry: ConfigEntry) -> RuntimeData:
     return cast("RuntimeData", hass.data[DOMAIN][entry.entry_id])
@@ -53,13 +62,17 @@ async def async_setup_entry(
     coordinator = _runtime(hass, entry).coordinator
     if coordinator is None:
         return
-    async_add_entities(
-        [
-            VivosunCureModeSelect(coordinator, device.device_id)
-            for device in coordinator.devices
-            if device.device_type == "curing_box"
-        ]
+    entities: list[SelectEntity] = [
+        VivosunCureModeSelect(coordinator, device.device_id)
+        for device in coordinator.devices
+        if device.device_type == "curing_box"
+    ]
+    entities.extend(
+        VivosunPlugModeSelect(coordinator, device.device_id)
+        for device in coordinator.devices
+        if device.device_type == "plug"
     )
+    async_add_entities(entities)
 
 
 class VivosunCureModeSelect(CoordinatorEntity[VivosunCoordinator], SelectEntity):  # type: ignore[misc]
@@ -125,4 +138,44 @@ class VivosunCureModeSelect(CoordinatorEntity[VivosunCoordinator], SelectEntity)
             {"state": {"desired": {"plan": {"stage1": payload}}}},
             device_id=self._device_id,
             qos=1,
+        )
+
+
+class VivosunPlugModeSelect(CoordinatorEntity[VivosunCoordinator], SelectEntity):  # type: ignore[misc]
+    """Mode selector for a Vivosun smart plug: Manual on/off vs Cycle timer."""
+
+    _attr_has_entity_name = True
+    _attr_name = "Mode"
+    _attr_icon = "mdi:sync"
+
+    def __init__(self, coordinator: VivosunCoordinator, device_id: str) -> None:
+        """Initialize the plug mode select."""
+        super().__init__(coordinator)
+        self._device_id = device_id
+        self._attr_unique_id = f"vivosun_growhub_{device_id}_plug_mode"
+        self._attr_options = [OPTION_PLUG_MANUAL, OPTION_PLUG_CYCLE]
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        return build_device_info(self.coordinator, self._device_id)
+
+    @property
+    def available(self) -> bool:
+        return is_entity_available(self.coordinator, self._device_id)
+
+    @property
+    def current_option(self) -> str | None:
+        plug = shadow_slice(self.coordinator, self._device_id, "plug1")
+        mode = plug.get("mode")
+        if isinstance(mode, int) and not isinstance(mode, bool):
+            return _PLUG_MODE_TO_OPTION.get(mode)
+        return None
+
+    async def async_select_option(self, option: str) -> None:
+        """Select the plug mode (Manual or Cycle)."""
+        mode = _PLUG_OPTION_TO_MODE.get(option)
+        if mode is None:
+            raise ValueError(f"Unsupported plug mode: {option}")
+        await self.coordinator.async_publish_shadow_update(
+            build_plug_mode_payload(mode), device_id=self._device_id, qos=1
         )

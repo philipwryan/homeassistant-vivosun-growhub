@@ -57,6 +57,16 @@ SHADOW_KEY_NW = "nw"
 SHADOW_KEY_AUTO = "auto"
 SHADOW_KEY_TUNIT = "tUnit"
 SHADOW_KEY_PLAN = "plan"
+SHADOW_KEY_PLUG = "plug1"
+SHADOW_KEY_CYCLE = "cycle"
+
+# Smart-plug (VSPLUG*, e.g. the A10 water-pump plug) manual level + modes.
+# Verified from device shadow recon: on/off is manu.lv 100/0 (like the H09),
+# mode 0=manual, 1=cycle, 2=auto; cycle carries onDur/offDur/tOffset (seconds).
+PLUG_LEVEL_ON = 100
+PLUG_MODE_MANUAL = 0
+PLUG_MODE_CYCLE = 1
+PLUG_MODE_AUTO = 2
 
 API_PLAN_STAGE_INFO_PATH = "/iot/plan/stageInfo"
 

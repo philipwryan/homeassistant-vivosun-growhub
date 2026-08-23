@@ -71,6 +71,8 @@ def infer_device_type(name: str, client_id: str = "") -> str:
         return "camera"
     if model_token.startswith("VSCB") or "vcure" in combined:
         return "curing_box"
+    if model_token.startswith("VSPLUG") or "smart plug" in combined:
+        return "plug"
     return "unknown"
 
 
