@@ -592,8 +592,15 @@ class MQTTClient:
                 await self._handle_packet(packet)
         except asyncio.CancelledError:
             raise
-        except websockets.exceptions.ConnectionClosedOK:
-            _LOGGER.debug("MQTT receive loop closed cleanly for %s", self._label)
+        except websockets.exceptions.ConnectionClosedOK as err:
+            _LOGGER.debug(
+                "MQTT receive loop closed cleanly for %s (%s)", self._label, _describe_close(err)
+            )
+            await self.disconnect()
+        except websockets.exceptions.ConnectionClosedError as err:
+            _LOGGER.warning(
+                "MQTT websocket closed unexpectedly for %s (%s)", self._label, _describe_close(err)
+            )
             await self.disconnect()
         except Exception:
             _LOGGER.exception("MQTT receive loop failed for %s", self._label)
@@ -652,11 +659,20 @@ class MQTTClient:
                 if not self._connected:
                     return
                 self._ping_response_event.clear()
+                ping_sent_at = asyncio.get_running_loop().time()
                 await self._send_packet(build_pingreq_packet())
+                _LOGGER.debug("PINGREQ sent for %s", self._label)
                 try:
                     await asyncio.wait_for(self._ping_response_event.wait(), timeout=ping_timeout)
                 except TimeoutError as err:
-                    raise MQTTPingTimeoutError("Timed out waiting for PINGRESP") from err
+                    raise MQTTPingTimeoutError(
+                        f"Timed out waiting for PINGRESP after {ping_timeout:.0f}s"
+                    ) from err
+                _LOGGER.debug(
+                    "PINGRESP received for %s after %.2fs",
+                    self._label,
+                    asyncio.get_running_loop().time() - ping_sent_at,
+                )
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -666,3 +682,16 @@ class MQTTClient:
     def _next_packet_id(self) -> int:
         self._packet_id = (self._packet_id % 0xFFFF) + 1
         return self._packet_id
+
+
+def _describe_close(err: websockets.exceptions.ConnectionClosed) -> str:
+    """Summarize websocket close frames so broker- and client-initiated closes are distinguishable."""
+
+    def _frame(frame: object) -> str:
+        if frame is None:
+            return "none"
+        code = getattr(frame, "code", None)
+        reason = getattr(frame, "reason", None)
+        return f"code={code} reason={reason!r}"
+
+    return f"rcvd: {_frame(getattr(err, 'rcvd', None))}; sent: {_frame(getattr(err, 'sent', None))}"

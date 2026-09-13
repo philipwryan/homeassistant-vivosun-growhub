@@ -49,6 +49,7 @@ _RECONNECT_BACKOFF_MAX = 60.0
 _RECONNECT_HEALTH_CHECK_SECONDS = 2.0
 _POINT_LOG_WINDOW_SECONDS = 300
 _SHADOW_REFRESH_INTERVAL_SECONDS = 30.0
+_CONNECTION_LOST_GRACE_SECONDS = 10.0
 
 
 class VivosunCoordinator(DataUpdateCoordinator[dict[str, object]]):  # type: ignore[misc]
@@ -94,6 +95,10 @@ class VivosunCoordinator(DataUpdateCoordinator[dict[str, object]]):  # type: ign
         # Reverse lookups for MQTT topic routing
         self._client_id_to_device_id: dict[str, str] = {}
         self._topic_prefix_to_device_id: dict[str, str] = {}
+
+        # Debounce state for shadow connection.connected flapping
+        self._connection_false_timers: dict[str, asyncio.TimerHandle] = {}
+        self._observed_connected: dict[str, bool] = {}
 
         self._refresh_task: asyncio.Task[None] | None = None
         self._reconnect_task: asyncio.Task[None] | None = None
@@ -192,6 +197,11 @@ class VivosunCoordinator(DataUpdateCoordinator[dict[str, object]]):  # type: ign
 
             await self._disconnect_support_capture_probe_client()
             await self._disconnect_mqtt_client()
+
+            for timer in self._connection_false_timers.values():
+                timer.cancel()
+            self._connection_false_timers.clear()
+            self._observed_connected.clear()
 
             self._started = False
             self._tokens = None
@@ -368,6 +378,12 @@ class VivosunCoordinator(DataUpdateCoordinator[dict[str, object]]):  # type: ign
             return
 
         device_id = self._route_topic_to_device(topic)
+        self._logger.debug(
+            "MQTT message on %s (%d bytes, qos=%d)",
+            redact_identifier(topic),
+            len(payload),
+            qos,
+        )
         self._support_capture.record(
             "mqtt_publish",
             data={
@@ -391,16 +407,31 @@ class VivosunCoordinator(DataUpdateCoordinator[dict[str, object]]):  # type: ign
                 ):
                     document = self._parse_json_object(payload)
                     parsed_shadow = parse_shadow_document(document)
-                    self._merge_shadow_state(device_id, parsed_shadow)
+                    version = _shadow_document_version(document)
+                    self._logger.debug(
+                        "Shadow document for %s via %s (version=%s, keys=%s)",
+                        self._device_label(device_id),
+                        _topic_kind(topic),
+                        version,
+                        sorted(parsed_shadow.get("reported_supported", {})),
+                    )
+                    self._apply_parsed_shadow_state(
+                        device_id, parsed_shadow, source=_topic_kind(topic), version=version
+                    )
                     if "plan" in parsed_shadow:
                         await self._refresh_plan_stages(force_refresh_active=True)
                     updated = True
                 elif topic.endswith("/update/delta"):
-                    self._parse_json_object(payload)
+                    delta_document = self._parse_json_object(payload)
+                    self._logger.debug(
+                        "Shadow delta for %s (version=%s)",
+                        self._device_label(device_id),
+                        delta_document.get("version"),
+                    )
             # Channel topics: {topic_prefix}/channel/app
             elif "/channel/app" in topic:
                 self._merge_sensor_state(device_id, parse_channel_sensor_payload(payload))
-                self._set_shadow_connection_state(device_id, True)
+                self._apply_connection_state(device_id, connected=True, source="channel/app")
                 updated = True
         except ShadowParseError:
             self._logger.debug(
@@ -636,6 +667,90 @@ class VivosunCoordinator(DataUpdateCoordinator[dict[str, object]]):  # type: ign
         device_shadow = self._shadow_states.setdefault(device_id, {})
         _deep_merge_mapping(device_shadow, {"connection": {"connected": connected}})
 
+    def _apply_parsed_shadow_state(
+        self,
+        device_id: str,
+        parsed_shadow: ShadowV1State,
+        *,
+        source: str,
+        version: object | None,
+    ) -> None:
+        """Merge a parsed shadow document, routing the connection flag through the debounce."""
+        connection = parsed_shadow.pop("connection", None)
+        self._merge_shadow_state(device_id, parsed_shadow)
+        if connection is not None:
+            self._apply_connection_state(
+                device_id,
+                connected=bool(connection.get("connected")),
+                source=source,
+                version=version,
+            )
+
+    def _apply_connection_state(
+        self,
+        device_id: str,
+        *,
+        connected: bool,
+        source: str,
+        version: object | None = None,
+    ) -> None:
+        """Track observed connection transitions and debounce disconnects.
+
+        A reported `connected: false` is held back for a grace period before it
+        reaches the shadow state (and therefore entity availability), because the
+        device-side session flaps for well under a second in practice. `true`
+        always applies immediately and cancels any pending disconnect.
+        """
+        previous = self._observed_connected.get(device_id)
+        if previous != connected:
+            self._observed_connected[device_id] = connected
+            self._logger.info(
+                "Device %s connection.connected %s -> %s (source=%s, version=%s)",
+                self._device_label(device_id),
+                previous,
+                connected,
+                source,
+                version,
+            )
+
+        if connected:
+            timer = self._connection_false_timers.pop(device_id, None)
+            if timer is not None:
+                timer.cancel()
+                self._logger.info(
+                    "Device %s reconnected within grace period; availability flap suppressed",
+                    self._device_label(device_id),
+                )
+            self._set_shadow_connection_state(device_id, True)
+            return
+
+        if self._shadow_connection_state(device_id) is False:
+            return
+        if _CONNECTION_LOST_GRACE_SECONDS <= 0:
+            self._set_shadow_connection_state(device_id, False)
+            return
+        if device_id not in self._connection_false_timers:
+            self._connection_false_timers[device_id] = asyncio.get_running_loop().call_later(
+                _CONNECTION_LOST_GRACE_SECONDS,
+                self._on_connection_grace_expired,
+                device_id,
+            )
+
+    def _on_connection_grace_expired(self, device_id: str) -> None:
+        """Mark a device disconnected after the grace period passed without recovery."""
+        self._connection_false_timers.pop(device_id, None)
+        self._logger.info(
+            "Device %s still reporting disconnected after %.0fs grace; marking unavailable",
+            self._device_label(device_id),
+            _CONNECTION_LOST_GRACE_SECONDS,
+        )
+        self._set_shadow_connection_state(device_id, False)
+        self.async_set_updated_data(self._build_state_snapshot())
+
+    def _device_label(self, device_id: str) -> str:
+        device = self.get_device(device_id)
+        return device.name if device is not None else redact_identifier(device_id)
+
     async def _refresh_plan_stages(self, *, force_refresh_active: bool = False) -> None:
         """Fetch plan stage details for any stage IDs found in shadow plan data."""
         if self._tokens is None:
@@ -835,6 +950,29 @@ class VivosunCoordinator(DataUpdateCoordinator[dict[str, object]]):  # type: ign
             region=aws_identity.aws_region,
             credentials=aws_credentials,
         )
+
+
+def _shadow_document_version(document: dict[str, object]) -> object | None:
+    """Extract the AWS IoT shadow document version, if present.
+
+    `get/accepted` and `update/accepted` carry it at the root; `update/documents`
+    nests it under `current`.
+    """
+    version = document.get("version")
+    if version is not None:
+        return version
+    current = document.get("current")
+    if isinstance(current, dict):
+        return current.get("version")
+    return None
+
+
+def _topic_kind(topic: str) -> str:
+    """Return the shadow topic suffix for logging without identifying data."""
+    for kind in ("get/accepted", "update/accepted", "update/documents", "update/delta", "channel/app"):
+        if topic.endswith("/" + kind) or f"/{kind}/" in topic:
+            return kind
+    return redact_identifier(topic)
 
 
 def _deep_merge_mapping(target: dict[str, object], source: dict[str, object]) -> None:
